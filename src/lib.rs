@@ -833,6 +833,112 @@ impl Kind {
             put_hex(out, d);
         }
     }
+
+    fn value<'a>(&self, d: &'a [u8], buf: &'a mut Vec<u8>) -> Datum<'a> {
+        let num = match self {
+            Kind::Boolean => scalar::<1>(d).map(|b| (b[0] != 0) as u8 as f64),
+            Kind::Integer => scalar(d).map(|b| i64::from_le_bytes(b) as f64),
+            Kind::Float => scalar(d).map(|b| f32::from_le_bytes(b) as f64),
+            Kind::Double => scalar(d).map(f64::from_le_bytes),
+            Kind::Str => match std::str::from_utf8(d) {
+                Ok(s) => return Datum::Str(s),
+                Err(_) => None,
+            },
+            Kind::Json => match std::str::from_utf8(d).map(serde_json::from_str) {
+                Ok(Ok(Value::Null)) => return Datum::Null,
+                Ok(Ok(Value::Bool(b))) => Some(b as u8 as f64),
+                Ok(Ok(Value::Number(n))) => n.as_f64(),
+                Ok(Ok(Value::String(s))) => {
+                    buf.clear();
+                    buf.extend_from_slice(s.as_bytes());
+                    return Datum::Str(std::str::from_utf8(buf).unwrap_or_default());
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(n) = num {
+            return Datum::Num(n);
+        }
+        buf.clear();
+        self.put_or_hex(buf, d);
+        match buf.first() {
+            Some(b'"') => {
+                Datum::Str(std::str::from_utf8(&buf[1..buf.len() - 1]).unwrap_or_default())
+            }
+            _ => Datum::Json(std::str::from_utf8(buf).unwrap_or_default()),
+        }
+    }
+}
+
+pub enum Datum<'a> {
+    Null,
+    Num(f64),
+    Str(&'a str),
+    Json(&'a str),
+}
+
+pub struct Sample<'a> {
+    pub index: usize,
+    pub id: u32,
+    pub name: &'a str,
+    pub ty: &'a str,
+    pub t: i64,
+    pub value: Datum<'a>,
+}
+
+pub fn records(
+    path: &Path,
+    include: &[String],
+    exclude: &[String],
+    mut f: impl FnMut(Sample<'_>),
+) -> Result<(), String> {
+    let shown = path.display();
+    if !path.is_file() {
+        return Err(format!("{shown} not found"));
+    }
+    let log = match path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("hoot"))
+    {
+        true => Log::Hoot(hoot::Hoot::open(path)?),
+        false => Log::open(path).ok_or_else(|| format!("{shown} is not a valid wpilog file"))?,
+    };
+    let filter = Filter {
+        include: include.iter().map(|g| compile(g)).collect(),
+        exclude: exclude.iter().map(|g| compile(g)).collect(),
+    };
+    let mut schemas = SchemaScan::new(&log);
+    let (mut live, mut started) = (IdMap::<(usize, String, String, Kind)>::default(), 0);
+    let mut buf = Vec::new();
+    log.scan(&filter, |e| {
+        schemas.observe(&e);
+        match e {
+            Event::Start(id, name, ty, _) if filter.wants(name) => {
+                let kind = Kind::new(ty, name, &schemas.scopes);
+                live.insert(id, (started, name.to_string(), ty.to_string(), kind));
+                started += 1;
+            }
+            Event::Start(id, ..) | Event::Finish(id) => {
+                live.remove(&id);
+            }
+            Event::Data(r) => {
+                if let Some((index, name, ty, kind)) = live.get(&r.entry) {
+                    f(Sample {
+                        index: *index,
+                        id: r.entry,
+                        name,
+                        ty,
+                        t: r.timestamp,
+                        value: kind.value(r.data, &mut buf),
+                    });
+                }
+            }
+            Event::Metadata(..) => {}
+        }
+        ControlFlow::Continue(())
+    });
+    Ok(())
 }
 
 fn number(ty: &str) -> Option<fn(&[u8]) -> Option<f64>> {
