@@ -11,6 +11,7 @@ use serde_json::Value;
 
 mod hoot;
 mod owlet;
+mod remote;
 pub mod update;
 
 const SCHEMA_PREFIX: &str = "/.schema/struct:";
@@ -1338,6 +1339,8 @@ const HELP: &str = "Read WPILib .wpilog or CTRE .hoot files as JSON.
 
 Usage: wpilog2json <COMMAND> FILE [OPTIONS]
 
+FILE is a .wpilog or .hoot path, or an http(s) URL to download (cached in the temp folder, gunzipped if needed).
+
 Commands:
   info      List entries with type, metadata, count and time range
   read      Print records as JSON Lines: {t, name, value}
@@ -1356,23 +1359,29 @@ const VERSION: &str = concat!("wpilog2json ", env!("CARGO_PKG_VERSION"), "\n");
 
 const INFO_HELP: &str = "List entries with type, metadata, count and time range.
 
-Usage: wpilog2json info FILE [-e GLOB ...] [-x GLOB ...] [--owlet]
+Usage: wpilog2json info FILE [-e GLOB ...] [-x GLOB ...] [--owlet] [--redownload]
+
+FILE is a path or an http(s) URL. URLs are downloaded once to the temp folder and gunzipped if needed.
 
 Options:
   -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
   -x, --exclude GLOB  Skip entries matching this glob; repeatable
       --owlet         Convert .hoot files with CTRE's owlet instead of reading them directly
+      --redownload    If FILE is an http(s) URL, download it again instead of using the cached copy
   -h, --help          Show this help
 ";
 
 const READ_HELP: &str = "Print records as JSON Lines: {t, name, value}.
 
-Usage: wpilog2json read FILE [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--every SEC] [--limit N] [--owlet]
+Usage: wpilog2json read FILE [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--every SEC] [--limit N] [--owlet] [--redownload]
+
+FILE is a path or an http(s) URL. URLs are downloaded once to the temp folder and gunzipped if needed.
 
 Options:
   -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
   -x, --exclude GLOB  Skip entries matching this glob; repeatable
       --owlet         Convert .hoot files with CTRE's owlet instead of reading them directly
+      --redownload    If FILE is an http(s) URL, download it again instead of using the cached copy
       --start SEC     First timestamp in seconds
       --end SEC       Last timestamp in seconds
       --every SEC     Per entry, skip records less than SEC after the last one printed
@@ -1383,24 +1392,30 @@ Options:
 const SNAPSHOT_HELP: &str =
     "Print each entry's latest value at a time, as JSON Lines: {t, name, value}.
 
-Usage: wpilog2json snapshot FILE --at SEC [-e GLOB ...] [-x GLOB ...] [--owlet]
+Usage: wpilog2json snapshot FILE --at SEC [-e GLOB ...] [-x GLOB ...] [--owlet] [--redownload]
+
+FILE is a path or an http(s) URL. URLs are downloaded once to the temp folder and gunzipped if needed.
 
 Options:
       --at SEC        Time in seconds
   -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
   -x, --exclude GLOB  Skip entries matching this glob; repeatable
       --owlet         Convert .hoot files with CTRE's owlet instead of reading them directly
+      --redownload    If FILE is an http(s) URL, download it again instead of using the cached copy
   -h, --help          Show this help
 ";
 
 const STATS_HELP: &str = "Print count, min, max and mean of numeric entries, as JSON Lines.
 
-Usage: wpilog2json stats FILE [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--owlet]
+Usage: wpilog2json stats FILE [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--owlet] [--redownload]
+
+FILE is a path or an http(s) URL. URLs are downloaded once to the temp folder and gunzipped if needed.
 
 Options:
   -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
   -x, --exclude GLOB  Skip entries matching this glob; repeatable
       --owlet         Convert .hoot files with CTRE's owlet instead of reading them directly
+      --redownload    If FILE is an http(s) URL, download it again instead of using the cached copy
       --start SEC     First timestamp in seconds
       --end SEC       Last timestamp in seconds
   -h, --help          Show this help
@@ -1433,6 +1448,7 @@ struct Args {
     limit: u64,
     at: f64,
     owlet: bool,
+    redownload: bool,
 }
 
 fn parse(
@@ -1465,6 +1481,7 @@ fn parse(
     };
     let windowed = matches!(cmd, Cmd::Read | Cmd::Stats);
     let (mut file, mut filter, mut at, mut owlet) = (None, Filter::default(), None, false);
+    let mut redownload = false;
     let (mut start, mut end, mut every, mut limit) = (f64::NEG_INFINITY, f64::INFINITY, 0.0, 0);
     while let Some(arg) = p.next()? {
         match arg {
@@ -1478,6 +1495,7 @@ fn parse(
             Long("limit") if cmd == Cmd::Read => limit = p.value()?.parse()?,
             Long("at") if cmd == Cmd::Snapshot => at = Some(p.value()?.parse()?),
             Long("owlet") => owlet = true,
+            Long("redownload") => redownload = true,
             Value(v) if file.is_none() => file = Some(PathBuf::from(v)),
             _ => return Err(arg.unexpected()),
         }
@@ -1498,6 +1516,7 @@ fn parse(
         limit,
         at: at.unwrap_or_default(),
         owlet,
+        redownload,
     }))
 }
 
@@ -1511,7 +1530,8 @@ pub fn run(
     out: &mut (impl Write + Send),
 ) -> Result<(), Error> {
     let mut help = HELP;
-    let Some(args) = parse(args, &mut help).map_err(|e| Error::Usage(help, e.to_string()))? else {
+    let Some(mut args) = parse(args, &mut help).map_err(|e| Error::Usage(help, e.to_string()))?
+    else {
         let _ = out.write_all(help.as_bytes());
         return Ok(());
     };
@@ -1526,6 +1546,9 @@ pub fn run(
         return Ok(());
     }
     let shown = args.file.display().to_string();
+    if remote::is_url(&shown) {
+        args.file = remote::fetch(&shown, args.redownload).map_err(Error::Fatal)?;
+    }
     if !args.file.is_file() {
         return Err(Error::Fatal(format!("{shown} not found")));
     }

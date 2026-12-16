@@ -1,9 +1,12 @@
 mod wpilog;
 
 use std::collections::BTreeSet;
-use std::io::Read;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use serde_json::{Value, json};
 use wpilog::{Writer, lp, save};
@@ -797,4 +800,106 @@ fn broken_pipe_exits_quietly() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Serves `body` with `status` to every request on a local port; returns the base URL and a request counter.
+fn serve(status: &str, body: Vec<u8>) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (status, counter) = (status.to_string(), hits.clone());
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") && conn.read(&mut byte).unwrap_or(0) == 1 {
+                request.push(byte[0]);
+            }
+            counter.fetch_add(1, Ordering::SeqCst);
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = conn.write_all(head.as_bytes());
+            let _ = conn.write_all(&body);
+        }
+    });
+    (url, hits)
+}
+
+/// Runs wpilog2json with its temp dir set to a fresh folder named `tmp`.
+fn run_in(tmp: &str, args: &[&str]) -> Output {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(tmp);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    run_with_tmp(&dir, args)
+}
+
+fn run_with_tmp(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_wpilog2json"))
+        .args(args)
+        .env("TMPDIR", dir)
+        .output()
+        .unwrap()
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    e.write_all(bytes).unwrap();
+    e.finish().unwrap()
+}
+
+fn info_without_file(out: &Output) -> Value {
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    v.as_object_mut().unwrap().remove("file");
+    v
+}
+
+#[test]
+fn remote_gzipped_and_plain_logs() {
+    let raw = std::fs::read(main_log()).unwrap();
+    let mut local = info(main_log());
+    local.as_object_mut().unwrap().remove("file");
+    for (tmp, body) in [("remote-gz", gzip(&raw)), ("remote-plain", raw.clone())] {
+        let (base, hits) = serve("200 OK", body);
+        let url = format!("{base}/api/logs/download?key=event/x/main.wpilog.gz");
+        let out = run_in(tmp, &["info", &url]);
+        assert_eq!(info_without_file(&out), local, "{tmp}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "{tmp}");
+    }
+}
+
+#[test]
+fn remote_cache_and_redownload() {
+    let (base, hits) = serve("200 OK", gzip(&std::fs::read(main_log()).unwrap()));
+    let url = format!("{base}/logs/main.wpilog.gz");
+    let first = run_in("remote-cache", &["info", &url]);
+    assert!(String::from_utf8_lossy(&first.stderr).contains("downloading"));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("remote-cache");
+    let second = run_with_tmp(&dir, &["info", &url]);
+    assert_eq!(info_without_file(&second), info_without_file(&first));
+    assert!(second.stderr.is_empty());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let again = run_with_tmp(&dir, &["info", &url, "--redownload"]);
+    assert_eq!(info_without_file(&again), info_without_file(&first));
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn remote_http_error() {
+    let (base, _) = serve("404 Not Found", b"nope".to_vec());
+    let url = format!("{base}/missing.wpilog");
+    let out = run_in("remote-404", &["info", &url]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot download"));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("remote-404")
+        .join("wpilog2json");
+    let left = std::fs::read_dir(&dir).into_iter().flatten().count();
+    assert_eq!(left, 0);
 }

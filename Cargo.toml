@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT"
 
 [dependencies]
+flate2 = "1"
 itoa = "1"
 lexopt = "0.3.2"
 memmap2 = "0.9.12"

@@ -33,13 +33,15 @@ The examples below use [jq](https://jqlang.org/). On Windows, install it with `w
 ## Usage
 
 ```sh
-wpilog2json info LOG [-e GLOB ...] [-x GLOB ...] [--owlet]
-wpilog2json read LOG [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--every SEC] [--limit N] [--owlet]
-wpilog2json snapshot LOG --at SEC [-e GLOB ...] [-x GLOB ...] [--owlet]
-wpilog2json stats LOG [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--owlet]
+wpilog2json info LOG [-e GLOB ...] [-x GLOB ...] [--owlet] [--redownload]
+wpilog2json read LOG [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--every SEC] [--limit N] [--owlet] [--redownload]
+wpilog2json snapshot LOG --at SEC [-e GLOB ...] [-x GLOB ...] [--owlet] [--redownload]
+wpilog2json stats LOG [-e GLOB ...] [-x GLOB ...] [--start SEC] [--end SEC] [--owlet] [--redownload]
 wpilog2json update
 wpilog2json --version
 ```
+
+`LOG` is a file path or an `http://`/`https://` URL. A URL is downloaded to `wpilog2json/` in the system temp folder (`/tmp` on Linux), named after the end of the URL, and later runs reuse that copy. A gzipped download is unpacked first, whether or not the URL ends in `.gz`. To fetch the file again, add `--redownload`.
 
 Every command takes `-e` and `-x`. `-e` takes a glob (`*`, `?`, `[...]`) that is matched against the full entry name. `-x` skips the entries that match its glob. You can repeat both. Without `-e`, the tool uses every entry.
 
@@ -81,6 +83,7 @@ wpilog2json read match.wpilog -e '/DriverStation/Enabled' | jq -s 'map(select(.v
 wpilog2json read match.wpilog -e '/RealOutputs/Odometry/*' --every 0.5
 wpilog2json snapshot match.wpilog --at 132.4 -e '/RealOutputs/*' -x '*/Pose*'
 wpilog2json stats match.wpilog -e '*Current*' | jq -s 'sort_by(-.max) | .[:5]'
+wpilog2json info 'https://logs.example.com/api/logs/download?key=event/match.wpilog.gz'
 ```
 
 ### How values are printed
