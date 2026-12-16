@@ -11,7 +11,7 @@ use serde_json::Value;
 
 mod hoot;
 mod owlet;
-mod remote;
+pub mod remote;
 pub mod update;
 
 const SCHEMA_PREFIX: &str = "/.schema/struct:";
