@@ -5,11 +5,12 @@
 //! a time, so memory stays bounded by the number of signals rather than the size of the file.
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::OnceLock;
 
-use crate::{Event, Filter, IdMap, Record, SCHEMA_PREFIX};
+use crate::{Event, Filter, IdHasher, IdMap, Record, SCHEMA_PREFIX};
 
 const HEADER: usize = 80;
 
@@ -73,9 +74,19 @@ impl BitReader<'_> {
         (self.data.len() - self.pos) as u64 * 8 + self.buffered as u64
     }
 
-    /// A byte, the end-of-stream symbol, or None when the input ends mid-code.
+    /// Consumes a run of up to `max` zero bytes at once. Byte 0's code is the single bit 1, so a run of
+    /// unchanged payload bytes (delta 0) is a run of 1 bits.
     #[inline]
-    fn symbol(&mut self) -> Option<u16> {
+    fn zeros(&mut self, max: usize) -> usize {
+        self.refill();
+        let n = self.bits.trailing_ones().min(self.buffered).min(max as u32);
+        self.bits = self.bits.checked_shr(n).unwrap_or(0);
+        self.buffered -= n;
+        n as usize
+    }
+
+    #[inline]
+    fn refill(&mut self) {
         if self.buffered < MAX_CODE {
             if let Some(chunk) = self.data.get(self.pos..self.pos + 8) {
                 // Bytes past the ones counted are ORed in again, unchanged, by the next refill.
@@ -91,6 +102,12 @@ impl BitReader<'_> {
                 }
             }
         }
+    }
+
+    /// A byte, the end-of-stream symbol, or None when the input ends mid-code.
+    #[inline]
+    fn symbol(&mut self) -> Option<u16> {
+        self.refill();
         let m = PREFIXES[(self.bits & ((1 << MAX_CODE) - 1)) as usize];
         let len = (m >> 9) as u32;
         // Zero-filled lookahead can run past the end, but the code itself must fit.
@@ -621,11 +638,14 @@ enum FieldValue {
 
 fn read_field(payload: &[u8], f: &CanField) -> FieldValue {
     let (start, end) = ((f.bit >> 3) as usize, ((f.bit + f.width - 1) >> 3) as usize);
-    let word = payload[start..=end]
-        .iter()
-        .rev()
-        .fold(0u64, |acc, &b| acc << 8 | b as u64)
-        >> (f.bit & 7);
+    // A field spans at most 5 bytes, so one 8-byte load covers it whenever the payload has room
+    let word = match payload.get(start..start + 8) {
+        Some(b) => u64::from_le_bytes(b.try_into().unwrap()),
+        None => payload[start..=end]
+            .iter()
+            .rev()
+            .fold(0u64, |acc, &b| acc << 8 | b as u64),
+    } >> (f.bit & 7);
     let raw = (word & ((1u64 << f.width) - 1)) as u32;
     FieldValue::Number(match f.decode {
         Decode::Func(g) => g(raw),
@@ -722,7 +742,9 @@ impl Hoot {
         &self.name
     }
 
-    pub fn scan(&self, filter: &Filter, f: impl FnMut(Event<'_>) -> ControlFlow<()>) {
+    /// With `values` false, CAN device fields come with empty data: decoding them is most of the
+    /// work after decompression, and callers that only count records or read times don't need it.
+    pub fn scan(&self, filter: &Filter, values: bool, f: impl FnMut(Event<'_>) -> ControlFlow<()>) {
         let c19_bus = match self.name.as_str() {
             "roboRIO Native CAN Bus" => "rio",
             "Simulation" => "sim",
@@ -736,6 +758,7 @@ impl Hoot {
                 buffered: 0,
             },
             c21: self.layout == 2,
+            values,
             c19_bus,
             sink: Sink {
                 f,
@@ -746,8 +769,8 @@ impl Hoot {
             previous: IdMap::default(),
             custom: IdMap::default(),
             networks: HashMap::new(),
-            labels: HashMap::new(),
-            talons: HashMap::new(),
+            labels: HashMap::default(),
+            talons: IdMap::default(),
             scratch: Vec::new(),
         };
         let _ = d.run();
@@ -814,14 +837,16 @@ struct Talon {
 struct Decoder<'a, F> {
     reader: BitReader<'a>,
     c21: bool,
+    /// Whether CAN device fields are decoded, see `Hoot::scan`
+    values: bool,
     c19_bus: &'a str,
     sink: Sink<'a, F>,
     /// The last payload of each record ID, which the next one is a delta from.
     previous: IdMap<Vec<u8>>,
     custom: IdMap<Custom>,
     networks: HashMap<u32, String>,
-    labels: HashMap<u64, Labels>,
-    talons: HashMap<u32, Talon>,
+    labels: HashMap<u64, Labels, BuildHasherDefault<IdHasher>>,
+    talons: IdMap<Talon>,
     scratch: Vec<u8>,
 }
 
@@ -885,9 +910,14 @@ impl<F: FnMut(Event<'_>) -> ControlFlow<()>> Decoder<'_, F> {
             let timestamp = low as i64 + ((flags as i64 & 0x7ff) << 32) + 1;
 
             if frame.is_none() && !custom {
-                for _ in 0..len {
-                    if self.reader.byte().is_none() {
-                        return ControlFlow::Continue(());
+                let mut i = 0;
+                while i < len {
+                    i += self.reader.zeros(len - i);
+                    if i < len {
+                        if self.reader.byte().is_none() {
+                            return ControlFlow::Continue(());
+                        }
+                        i += 1;
                     }
                 }
                 if kind < VALUE && frame_id == TALON_STARTUP {
@@ -898,11 +928,17 @@ impl<F: FnMut(Event<'_>) -> ControlFlow<()>> Decoder<'_, F> {
             // Delta history uses the full ID, including the packed length of short custom values, but not the bus.
             let mut payload = self.previous.remove(&id).unwrap_or_default();
             payload.resize(len, 0);
-            for b in payload.iter_mut() {
-                let Some(delta) = self.reader.byte() else {
-                    return ControlFlow::Continue(());
-                };
-                *b = b.wrapping_add(delta);
+            let mut i = 0;
+            while i < len {
+                // Unchanged bytes are a delta of 0, which leaves the byte as it was
+                i += self.reader.zeros(len - i);
+                if i < len {
+                    let Some(delta) = self.reader.byte() else {
+                        return ControlFlow::Continue(());
+                    };
+                    payload[i] = payload[i].wrapping_add(delta);
+                    i += 1;
+                }
             }
             let result = match frame {
                 Some(i) => self.device(&frames()[i], network, id, timestamp, &payload),
@@ -978,6 +1014,10 @@ impl<F: FnMut(Event<'_>) -> ControlFlow<()>> Decoder<'_, F> {
             .zip(&labels.entries)
             .filter(|(_, e)| e.is_some())
         {
+            if !self.values {
+                self.sink.data(entry, timestamp, &[])?;
+                continue;
+            }
             match read_field(payload, f) {
                 FieldValue::Number(v) => self.sink.data(entry, timestamp, &v.to_le_bytes())?,
                 FieldValue::Text(s) => self.sink.data(entry, timestamp, s.as_bytes())?,
@@ -986,7 +1026,7 @@ impl<F: FnMut(Event<'_>) -> ControlFlow<()>> Decoder<'_, F> {
         if frame.device != "TalonFX" {
             return ControlFlow::Continue(());
         }
-        let (path, timestamp_entry) = (labels.path.clone(), labels.timestamp);
+        let timestamp_entry = labels.timestamp;
         match self.talons.get_mut(&((network as u32) << 6 | (id & 63))) {
             Some(talon) if timestamp <= talon.timestamp => ControlFlow::Continue(()),
             Some(talon) => {
@@ -1010,9 +1050,9 @@ impl<F: FnMut(Event<'_>) -> ControlFlow<()>> Decoder<'_, F> {
                     timestamp,
                     &(timestamp as f64 / 1e6).to_le_bytes(),
                 )?;
-                let entry = self
-                    .sink
-                    .entry(&format!("{path}/ResetCount"), "int64", None)?;
+                // Only on a device's first frame, so formatting the name here is cheap
+                let name = format!("{}/ResetCount", self.labels[&key].path);
+                let entry = self.sink.entry(&name, "int64", None)?;
                 self.sink.data(entry, timestamp, &0i64.to_le_bytes())
             }
         }

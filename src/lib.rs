@@ -30,6 +30,10 @@ impl Hasher for IdHasher {
         self.0 = (id as u64).wrapping_mul(0x9e3779b97f4a7c15);
     }
 
+    fn write_u64(&mut self, id: u64) {
+        self.0 = id.wrapping_mul(0x9e3779b97f4a7c15);
+    }
+
     fn finish(&self) -> u64 {
         self.0
     }
@@ -124,7 +128,22 @@ impl Log {
     }
 
     /// Streams the log's entries and records. Borrowed data lives only until the callback returns.
-    fn scan(&self, filter: &Filter, mut f: impl FnMut(Event<'_>) -> ControlFlow<()>) {
+    fn scan(&self, filter: &Filter, f: impl FnMut(Event<'_>) -> ControlFlow<()>) {
+        self.scan_values(filter, true, f)
+    }
+
+    /// Like `scan`, for callers that use only records' entries and times: a hoot log's CAN device
+    /// records then come with empty data, which skips decoding their fields.
+    fn scan_times(&self, filter: &Filter, f: impl FnMut(Event<'_>) -> ControlFlow<()>) {
+        self.scan_values(filter, false, f)
+    }
+
+    fn scan_values(
+        &self,
+        filter: &Filter,
+        values: bool,
+        mut f: impl FnMut(Event<'_>) -> ControlFlow<()>,
+    ) {
         match self {
             Log::Wpilog(buf) => {
                 for r in wpilog_records(buf) {
@@ -140,7 +159,7 @@ impl Log {
                     }
                 }
             }
-            Log::Hoot(h) => h.scan(filter, f),
+            Log::Hoot(h) => h.scan(filter, values, f),
         }
     }
 }
@@ -1136,7 +1155,8 @@ fn info(log: &Log, file: &str, filter: &Filter, out: &mut impl Write) -> io::Res
         HashMap::<String, usize>::new(),
         IdMap::default(),
     );
-    log.scan(filter, |e| {
+    // Only counts and times are listed, so values needn't be decoded
+    log.scan_times(filter, |e| {
         match e {
             Event::Start(id, name, ty, meta) if filter.wants(name) => {
                 let i = *index.entry(name.to_string()).or_insert_with(|| {
