@@ -4,13 +4,14 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, ErrorKind, Write};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc;
 
 use serde_json::Value;
 
 mod hoot;
 mod owlet;
+mod par;
 pub mod remote;
 pub mod update;
 
@@ -40,6 +41,65 @@ impl Hasher for IdHasher {
 }
 
 type IdMap<V> = HashMap<u32, V, BuildHasherDefault<IdHasher>>;
+
+/// Values by entry id. Writers number entries from 1 up, so small ids index a vector, which is
+/// cheaper per record than hashing; larger ids fall back to a map.
+#[derive(Clone)]
+struct Ids<V> {
+    dense: Vec<Option<V>>,
+    sparse: IdMap<V>,
+}
+
+impl<V> Default for Ids<V> {
+    fn default() -> Self {
+        Ids {
+            dense: Vec::new(),
+            sparse: IdMap::default(),
+        }
+    }
+}
+
+impl<V> Ids<V> {
+    const DENSE: u32 = 1 << 16;
+
+    #[inline]
+    fn get(&self, id: &u32) -> Option<&V> {
+        match self.dense.get(*id as usize) {
+            Some(v) => v.as_ref(),
+            None if *id < Self::DENSE => None,
+            None => self.sparse.get(id),
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: &u32) -> Option<&mut V> {
+        match self.dense.get_mut(*id as usize) {
+            Some(v) => v.as_mut(),
+            None if *id < Self::DENSE => None,
+            None => self.sparse.get_mut(id),
+        }
+    }
+
+    fn insert(&mut self, id: u32, v: V) {
+        if id >= Self::DENSE {
+            self.sparse.insert(id, v);
+            return;
+        }
+        if self.dense.len() <= id as usize {
+            self.dense.resize_with(id as usize + 1, || None);
+        }
+        self.dense[id as usize] = Some(v);
+    }
+
+    fn remove(&mut self, id: &u32) {
+        match self.dense.get_mut(*id as usize) {
+            Some(v) => *v = None,
+            None => {
+                self.sparse.remove(id);
+            }
+        }
+    }
+}
 
 fn le(bytes: &[u8]) -> u64 {
     match *bytes {
@@ -73,6 +133,18 @@ impl<'a> Iterator for Records<'a> {
             return None;
         }
         let h = buf[0] as usize;
+        // Nearly every record has a 1-byte id and size and a 4-byte time, so that case goes first
+        if h == 0x30
+            && let Some(&[_, entry, size, a, b, c, d]) = buf.first_chunk::<7>()
+        {
+            let data = buf[7..].get(..size as usize)?;
+            self.pos += 7 + size as usize;
+            return Some(Record {
+                entry: entry as u32,
+                timestamp: u32::from_le_bytes([a, b, c, d]) as i64,
+                data,
+            });
+        }
         let (e, s, t) = ((h & 3) + 1, (h >> 2 & 3) + 1, (h >> 4 & 7) + 1);
         let header = 1 + e + s + t;
         if buf.len() < header {
@@ -255,7 +327,7 @@ struct Field {
     enums: HashMap<i64, String>,
 }
 
-type Schemas = HashMap<String, Rc<Vec<Field>>>;
+type Schemas = HashMap<String, Arc<Vec<Field>>>;
 
 fn split_word(s: &str) -> (&str, &str) {
     s.split_at(
@@ -348,7 +420,7 @@ fn parse_schema(text: &str) -> Option<Vec<Field>> {
 #[derive(Default)]
 struct SchemaScan {
     streaming: bool,
-    ids: IdMap<(String, String)>,
+    ids: Ids<(String, String)>,
     scopes: Vec<(String, Schemas)>,
 }
 
@@ -388,25 +460,36 @@ impl SchemaScan {
                 self.ids.remove(&id);
             }
             Event::Data(ref r) => {
-                let Some((prefix, name)) = self.ids.get(&r.entry) else {
-                    return;
-                };
-                let Some(fields) = std::str::from_utf8(r.data).ok().and_then(parse_schema) else {
-                    return;
-                };
-                let i = self
-                    .scopes
-                    .iter()
-                    .position(|(p, _)| p == prefix)
-                    .unwrap_or_else(|| {
-                        self.scopes.push((prefix.to_string(), Schemas::new()));
-                        self.scopes.len() - 1
-                    });
-                self.scopes[i].1.insert(name.to_string(), Rc::new(fields));
+                if let Some((prefix, name)) = self.ids.get(&r.entry) {
+                    let (prefix, name) = (prefix.clone(), name.clone());
+                    self.add_schema(&prefix, &name, r.data);
+                }
             }
             Event::Metadata(..) => {}
         }
     }
+
+    /// Adds the schema in `data` for struct `name`, logged under `prefix`.
+    fn add_schema(&mut self, prefix: &str, name: &str, data: &[u8]) {
+        let Some(fields) = std::str::from_utf8(data).ok().and_then(parse_schema) else {
+            return;
+        };
+        let i = self
+            .scopes
+            .iter()
+            .position(|(p, _)| p == prefix)
+            .unwrap_or_else(|| {
+                self.scopes.push((prefix.to_string(), Schemas::new()));
+                self.scopes.len() - 1
+            });
+        self.scopes[i].1.insert(name.to_string(), Arc::new(fields));
+    }
+}
+
+/// Splits an entry name like `/AdvantageKit/.schema/struct:Pose2d` into its prefix and struct name.
+fn schema_name(name: &str) -> Option<(&str, &str)> {
+    let i = name.find(SCHEMA_PREFIX)?;
+    Some((&name[..i], &name[i + SCHEMA_PREFIX.len()..]))
 }
 
 fn schemas_for(scopes: &[(String, Schemas)], name: &str) -> Schemas {
@@ -611,7 +694,7 @@ fn shr(v: u64, n: u64) -> u64 {
 }
 
 struct Node {
-    fields: Rc<Vec<Field>>,
+    fields: Arc<Vec<Field>>,
     subs: Vec<usize>,
 }
 
@@ -929,7 +1012,7 @@ pub fn records(
         exclude: exclude.iter().map(|g| compile(g)).collect(),
     };
     let mut schemas = SchemaScan::new(&log);
-    let (mut live, mut started) = (IdMap::<(usize, String, String, Kind)>::default(), 0);
+    let (mut live, mut started) = (Ids::<(usize, String, String, Kind)>::default(), 0);
     let mut buf = Vec::new();
     log.scan(&filter, |e| {
         schemas.observe(&e);
@@ -1084,7 +1167,7 @@ fn read(log: &Log, args: &Args, out: &mut (impl Write + Send)) -> io::Result<()>
 fn format_records(log: &Log, args: &Args, mut flush: impl FnMut(&mut Vec<u8>) -> bool) {
     let mut schemas = SchemaScan::new(log);
     let every = (args.every * 1e6) as i64;
-    let mut live: IdMap<(Vec<u8>, Kind, i64)> = IdMap::default();
+    let mut live: Ids<(Vec<u8>, Kind, i64)> = Ids::default();
     let (mut buf, mut count, mut closed) = (Vec::with_capacity(1 << 21), 0, false);
     let (mut stamp_ts, mut stamp, mut inside) = (None, Vec::new(), false);
     log.scan(&args.filter, |e| {
@@ -1153,7 +1236,7 @@ fn info(log: &Log, file: &str, filter: &Filter, out: &mut impl Write) -> io::Res
     let (mut stats, mut index, mut live) = (
         Vec::<Stat>::new(),
         HashMap::<String, usize>::new(),
-        IdMap::default(),
+        Ids::default(),
     );
     // Only counts and times are listed, so values needn't be decoded
     log.scan_times(filter, |e| {
@@ -1194,6 +1277,10 @@ fn info(log: &Log, file: &str, filter: &Filter, out: &mut impl Write) -> io::Res
         }
         ControlFlow::Continue(())
     });
+    write_info(log, file, &stats, out)
+}
+
+fn write_info(log: &Log, file: &str, stats: &[Stat], out: &mut impl Write) -> io::Result<()> {
     let mut entries: Vec<&Stat> = stats.iter().filter(|s| s.count > 0).collect();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let seconds = |t: Option<i64>, out: &mut Vec<u8>| match t {
@@ -1234,7 +1321,7 @@ fn info(log: &Log, file: &str, filter: &Filter, out: &mut impl Write) -> io::Res
 fn snapshot(log: &Log, filter: &Filter, at: f64, out: &mut impl Write) -> io::Result<()> {
     let mut schemas = SchemaScan::new(log);
     // Entries that share a name share a slot, which holds the latest record's time, value and entry kind.
-    let (mut kinds, mut live) = (Vec::new(), IdMap::default());
+    let (mut kinds, mut live) = (Vec::new(), Ids::default());
     let (mut slots, mut latest) = (
         HashMap::<String, usize>::new(),
         Vec::<(String, Option<(i64, Vec<u8>, usize)>)>::new(),
@@ -1272,15 +1359,30 @@ fn snapshot(log: &Log, filter: &Filter, at: f64, out: &mut impl Write) -> io::Re
         }
         ControlFlow::Continue(())
     });
-    latest.sort_by(|a, b| a.0.cmp(&b.0));
+    let latest = latest
+        .iter()
+        .filter_map(|(n, l)| {
+            l.as_ref()
+                .map(|(t, data, k)| (n.as_str(), *t, &kinds[*k], &data[..]))
+        })
+        .collect();
+    write_snapshot(latest, out)
+}
+
+/// Prints each entry's latest record: its name, time, kind and data.
+fn write_snapshot(
+    mut latest: Vec<(&str, i64, &Kind, &[u8])>,
+    out: &mut impl Write,
+) -> io::Result<()> {
+    latest.sort_by(|a, b| a.0.cmp(b.0));
     let mut buf = Vec::new();
-    for (name, (t, data, k)) in latest.iter().filter_map(|(n, l)| Some((n, l.as_ref()?))) {
+    for (name, t, kind, data) in latest {
         buf.extend_from_slice(b"{\"t\":");
-        put_seconds(&mut buf, *t);
+        put_seconds(&mut buf, t);
         buf.extend_from_slice(b",\"name\":");
         put_str(&mut buf, name);
         buf.extend_from_slice(b",\"value\":");
-        kinds[*k].put_or_hex(&mut buf, data);
+        kind.put_or_hex(&mut buf, data);
         buf.extend_from_slice(b"}\n");
     }
     out.write_all(&buf)
@@ -1298,7 +1400,7 @@ fn stats(log: &Log, args: &Args, out: &mut impl Write) -> io::Result<()> {
     let (mut sums, mut index, mut live) = (
         Vec::<Summary>::new(),
         HashMap::<String, usize>::new(),
-        IdMap::default(),
+        Ids::default(),
     );
     log.scan(&args.filter, |e| {
         match e {
@@ -1337,6 +1439,10 @@ fn stats(log: &Log, args: &Args, out: &mut impl Write) -> io::Result<()> {
         }
         ControlFlow::Continue(())
     });
+    write_stats(sums, out)
+}
+
+fn write_stats(mut sums: Vec<Summary>, out: &mut impl Write) -> io::Result<()> {
     sums.sort_by(|a, b| a.name.cmp(&b.name));
     let mut buf = Vec::new();
     for s in sums.iter().filter(|s| s.count > 0) {
@@ -1586,13 +1692,32 @@ pub fn run(
         false => Log::open(path)
             .ok_or_else(|| Error::Fatal(format!("{shown} is not a valid wpilog file")))?,
     };
-    let result = match args.cmd {
-        Cmd::Info => info(&log, &shown, &args.filter, out),
-        Cmd::Read => read(&log, &args, out),
-        Cmd::Snapshot => snapshot(&log, &args.filter, args.at, out),
-        Cmd::Stats => stats(&log, &args, out),
-        Cmd::Update => unreachable!(),
+    let result = match &log {
+        Log::Wpilog(buf) => {
+            let chunk = par::chunk(buf.len());
+            match args.cmd {
+                Cmd::Info => write_info(&log, &shown, &par::info(buf, chunk, &args.filter), out),
+                Cmd::Read => par::read(&par::Plan::new(buf, chunk), &args, out),
+                Cmd::Snapshot => par::snapshot(buf, chunk, &args.filter, args.at, out),
+                Cmd::Stats => write_stats(par::stats(buf, chunk, &args), out),
+                Cmd::Update => unreachable!(),
+            }
+        }
+        Log::Hoot(_) => match args.cmd {
+            Cmd::Info => info(&log, &shown, &args.filter, out),
+            Cmd::Read => read(&log, &args, out),
+            Cmd::Snapshot => snapshot(&log, &args.filter, args.at, out),
+            Cmd::Stats => stats(&log, &args, out),
+            Cmd::Update => unreachable!(),
+        },
     };
+    // Unmapping a big log that many threads have read takes milliseconds, which the process
+    // needn't wait for when it exits next. A converted log is unmapped first, so its temporary file
+    // can be removed.
+    match converted {
+        None => drop(std::thread::spawn(move || drop(log))),
+        Some(temp) => drop((log, temp)),
+    }
     match result.and_then(|_| out.flush()) {
         Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(()),
         r => r.map_err(|e| Error::Fatal(e.to_string())),
