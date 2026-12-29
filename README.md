@@ -41,7 +41,9 @@ wpilog2json update
 wpilog2json --version
 ```
 
-`LOG` is a file path or an `http://`/`https://` URL. A URL is downloaded to `wpilog2json/` in the system temp folder (`/tmp` on Linux), named after the end of the URL, and later runs reuse that copy. A gzipped download is unpacked first, whether or not the URL ends in `.gz`. To fetch the file again, add `--redownload`.
+`LOG` is a file path or an `http://`, `https://`, or `ssh://` URL. A URL is downloaded to `wpilog2json/` in the system temp folder (`/tmp` on Linux), named after the end of the URL, and later runs reuse that copy. Gzipped downloads are unpacked automatically. To fetch the file again, add `--redownload`.
+
+An SSH URL takes a host or SSH config alias and one absolute file path. It uses OpenSSH on your PATH with your usual SSH config and requires noninteractive authentication. Quote the URL when the path contains spaces or shell punctuation. Write the remote path literally, including spaces.
 
 Every command takes `-e` and `-x`. `-e` takes a glob (`*`, `?`, `[...]`) that is matched against the full entry name. `-x` skips the entries that match its glob. You can repeat both. Without `-e`, the tool uses every entry.
 
@@ -84,6 +86,7 @@ wpilog2json read match.wpilog -e '/RealOutputs/Odometry/*' --every 0.5
 wpilog2json snapshot match.wpilog --at 132.4 -e '/RealOutputs/*' -x '*/Pose*'
 wpilog2json stats match.wpilog -e '*Current*' | jq -s 'sort_by(-.max) | .[:5]'
 wpilog2json info 'https://logs.example.com/api/logs/download?key=event/match.wpilog.gz'
+wpilog2json info 'ssh://nas/mnt/user/frc/match.wpilog'
 ```
 
 ### How values are printed

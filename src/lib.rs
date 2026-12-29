@@ -1493,7 +1493,7 @@ Options:
   -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
   -x, --exclude GLOB  Skip entries matching this glob; repeatable
       --owlet         Convert .hoot files with CTRE's owlet instead of reading them directly
-      --redownload    If FILE is an http(s) URL, download it again instead of using the cached copy
+      --redownload    Download an HTTP or SSH URL again instead of using the cached copy
   -h, --help          Show this help
 ";
 
@@ -1507,7 +1507,7 @@ Options:
   -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
   -x, --exclude GLOB  Skip entries matching this glob; repeatable
       --owlet         Convert .hoot files with CTRE's owlet instead of reading them directly
-      --redownload    If FILE is an http(s) URL, download it again instead of using the cached copy
+      --redownload    Download an HTTP or SSH URL again instead of using the cached copy
       --start SEC     First timestamp in seconds
       --end SEC       Last timestamp in seconds
       --every SEC     Per entry, skip records less than SEC after the last one printed
@@ -1527,7 +1527,7 @@ Options:
   -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
   -x, --exclude GLOB  Skip entries matching this glob; repeatable
       --owlet         Convert .hoot files with CTRE's owlet instead of reading them directly
-      --redownload    If FILE is an http(s) URL, download it again instead of using the cached copy
+      --redownload    Download an HTTP or SSH URL again instead of using the cached copy
   -h, --help          Show this help
 ";
 
@@ -1541,7 +1541,7 @@ Options:
   -e, --entry GLOB    Entry name glob (*, ?, [...]); repeatable
   -x, --exclude GLOB  Skip entries matching this glob; repeatable
       --owlet         Convert .hoot files with CTRE's owlet instead of reading them directly
-      --redownload    If FILE is an http(s) URL, download it again instead of using the cached copy
+      --redownload    Download an HTTP or SSH URL again instead of using the cached copy
       --start SEC     First timestamp in seconds
       --end SEC       Last timestamp in seconds
   -h, --help          Show this help

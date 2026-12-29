@@ -903,3 +903,71 @@ fn remote_http_error() {
     let left = std::fs::read_dir(&dir).into_iter().flatten().count();
     assert_eq!(left, 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn ssh_download_cache_and_failed_refresh() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("ssh-download");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let ssh = dir.join("ssh");
+    fs::write(
+        &ssh,
+        r#"#!/bin/sh
+while [ "$#" -gt 0 ] && [ "$1" != nas ]; do shift; done
+[ "$#" -gt 0 ] || exit 2
+shift
+sh -c "$*" || exit $?
+if [ "$FAIL_TRANSFER" = 1 ]; then
+    printf '%s\n' 'connection closed' >&2
+    exit 255
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(dir.clone())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    let log = dir.join("drive's match #1.wpilog");
+    let zipped = log.with_extension("wpilog.gz");
+    let bytes = fs::read(main_log()).unwrap();
+    fs::write(&log, &bytes).unwrap();
+    fs::write(&zipped, gzip(&bytes)).unwrap();
+    let run = |source: &str, refresh: bool, fail: bool| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_wpilog2json"));
+        command
+            .env("PATH", &path)
+            .env("TMPDIR", &dir)
+            .env("FAIL_TRANSFER", if fail { "1" } else { "0" })
+            .args(["info", source]);
+        if refresh {
+            command.arg("--redownload");
+        }
+        command.output().unwrap()
+    };
+
+    let mut expected = info(main_log());
+    expected.as_object_mut().unwrap().remove("file");
+    let replacement = Writer::new("refreshed log").buf;
+    for (file, new_bytes) in [(&log, replacement.clone()), (&zipped, gzip(&replacement))] {
+        let source = format!("ssh://nas{}", file.display());
+        let first = run(&source, false, false);
+        assert_eq!(info_without_file(&first), expected);
+        let first: Value = serde_json::from_slice(&first.stdout).unwrap();
+        assert_eq!(first["file"], source);
+
+        fs::write(file, new_bytes).unwrap();
+        let failed = run(&source, true, true);
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("connection closed"));
+        assert_eq!(info_without_file(&run(&source, false, true)), expected);
+        let refreshed = info_without_file(&run(&source, true, false));
+        assert_eq!(refreshed["extraHeader"], "refreshed log");
+    }
+}
