@@ -127,7 +127,7 @@ pub fn ssh_logs(url: &str) -> Result<Vec<String>, String> {
     let path = if path.is_empty() { "/" } else { path };
     let script = format!(
         "p={}; if [ -f \"$p\" ]; then printf '%s\\0' \"$p\"; \
-         elif [ -d \"$p\" ]; then find -H \"$p\" -type f \\( -iname '*.wpilog' -o -iname '*.wpilog.gz' \\) -print0; \
+         elif [ -d \"$p\" ]; then find -H \"$p\" -type f \\( -iname '*.wpilog' -o -iname '*.wpilog.gz' -o -iname '*.wpilogxz' \\) -print0; \
          else printf 'file or directory not found: %s\\n' \"$p\" >&2; exit 1; fi",
         shell_arg(path)
     );
