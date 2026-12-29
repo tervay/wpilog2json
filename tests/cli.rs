@@ -904,6 +904,48 @@ fn remote_http_error() {
     assert_eq!(left, 0);
 }
 
+#[test]
+fn wpilogxz_matches_uncompressed_log() {
+    let compressed = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/sample.wpilogxz"
+    );
+    let mut writer = Writer::new("xz test");
+    let speed = writer.start("/speed", "double", "");
+    writer.append(speed, S, &1.25f64.to_le_bytes());
+    writer.append(speed, 2 * S, &3.5f64.to_le_bytes());
+    let plain = save("xz-test.wpilog", &writer.buf);
+
+    let mut expected = info(&plain);
+    expected["file"] = json!(compressed);
+    assert_eq!(info(compressed), expected);
+    for (command, options) in [
+        ("read", &[][..]),
+        ("stats", &[][..]),
+        ("snapshot", &["--at", "1.5"][..]),
+    ] {
+        assert_eq!(
+            stdout(&[&[command, compressed], options].concat()),
+            stdout(&[&[command, &plain], options].concat()),
+        );
+    }
+
+    let bytes = include_bytes!("fixtures/sample.wpilogxz");
+    let (base, hits) = serve("200 OK", bytes.to_vec());
+    let url = format!("{base}/sample.wpilogxz?token=test");
+    expected.as_object_mut().unwrap().remove("file");
+    assert_eq!(
+        info_without_file(&run_in("remote-xz", &["info", &url])),
+        expected
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    let truncated = save("truncated.wpilogxz", &bytes[..bytes.len() - 4]);
+    let out = run(&["info", &truncated]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot decompress"));
+}
+
 #[cfg(unix)]
 #[test]
 fn ssh_download_cache_and_failed_refresh() {

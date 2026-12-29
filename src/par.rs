@@ -1111,7 +1111,7 @@ mod tests {
         for (seed, truncate) in [(1, false), (2, true), (3, false)] {
             let path = dir.join(format!("{seed}.wpilog"));
             std::fs::write(&path, log(seed, truncate)).unwrap();
-            let log = Log::open(&path).unwrap();
+            let log = Log::open_wpilog(&path, path.display()).unwrap();
             for &(cmd, flags) in cases {
                 for chunk in [29, 300, 4096, 1 << 30] {
                     let (one, par) = both(&log, cmd, flags, chunk);

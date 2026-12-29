@@ -1,6 +1,6 @@
 [package]
 name = "wpilog2json"
-version = "0.15.0"
+version = "0.16.0"
 edition = "2024"
 license = "MIT"
 
@@ -8,10 +8,12 @@ license = "MIT"
 flate2 = "1"
 itoa = "1"
 lexopt = "0.3.2"
+lzma-rust2 = { version = "0.27", default-features = false, features = ["std", "xz"] }
 memmap2 = "0.9.12"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha1_smol = "1.0.1"
+tempfile = "3"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 zmij = "1"
 

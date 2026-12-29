@@ -45,6 +45,8 @@ wpilog2json --version
 
 An SSH URL takes a host or SSH config alias and one absolute file path. It uses OpenSSH on your PATH with your usual SSH config and requires noninteractive authentication. Quote the URL when the path contains spaces or shell punctuation. Write the remote path literally, including spaces.
 
+`.wpilogxz` files are XZ-compressed WPILOGs. Pass one to any read command using a local path or URL. Decompression uses temporary disk space for the unpacked log.
+
 Every command takes `-e` and `-x`. `-e` takes a glob (`*`, `?`, `[...]`) that is matched against the full entry name. `-x` skips the entries that match its glob. You can repeat both. Without `-e`, the tool uses every entry.
 
 `info` prints one JSON object that lists every entry in the log:

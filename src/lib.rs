@@ -165,6 +165,14 @@ fn map(path: &Path) -> Option<memmap2::Mmap> {
     unsafe { memmap2::Mmap::map(&std::fs::File::open(path).ok()?) }.ok()
 }
 
+fn map_wpilogxz(source: &[u8]) -> std::io::Result<memmap2::Mmap> {
+    let mut decoder = lzma_rust2::XzReader::new(source, true);
+    let mut file = tempfile::tempfile()?;
+    std::io::copy(&mut decoder, &mut file)?;
+    // This unnamed file has no other writers, and the mapping keeps its contents alive.
+    unsafe { memmap2::Mmap::map(&file) }
+}
+
 fn wpilog_records(buf: &[u8]) -> Records<'_> {
     let start = 12 + le(&buf[8..12]) as usize;
     Records {
@@ -179,12 +187,20 @@ enum Log {
 }
 
 impl Log {
-    fn open(path: &Path) -> Option<Log> {
-        let buf = map(path)?;
+    fn open_wpilog(path: &Path, shown: impl std::fmt::Display) -> Result<Log, String> {
+        let invalid = || format!("{shown} is not a valid wpilog file");
+        let mut buf = map(path).ok_or_else(invalid)?;
+        if buf.starts_with(b"\xfd7zXZ\0")
+            || path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("wpilogxz"))
+        {
+            buf = map_wpilogxz(&buf).map_err(|e| format!("cannot decompress {shown}: {e}"))?;
+        }
         let valid = buf.len() >= 12
             && &buf[..6] == b"WPILOG"
             && u16::from_le_bytes([buf[6], buf[7]]) >= 0x0100;
-        valid.then_some(Log::Wpilog(buf))
+        valid.then_some(Log::Wpilog(buf)).ok_or_else(invalid)
     }
 
     fn extra_header(&self) -> String {
@@ -1005,7 +1021,7 @@ pub fn records(
         .is_some_and(|e| e.eq_ignore_ascii_case("hoot"))
     {
         true => Log::Hoot(hoot::Hoot::open(path)?),
-        false => Log::open(path).ok_or_else(|| format!("{shown} is not a valid wpilog file"))?,
+        false => Log::open_wpilog(path, shown)?,
     };
     let filter = Filter {
         include: include.iter().map(|g| compile(g)).collect(),
@@ -1689,8 +1705,7 @@ pub fn run(
     let path = converted.as_ref().map_or(args.file.as_path(), |t| &t.0);
     let log = match is_hoot && !args.owlet {
         true => Log::Hoot(hoot::Hoot::open(&args.file).map_err(Error::Fatal)?),
-        false => Log::open(path)
-            .ok_or_else(|| Error::Fatal(format!("{shown} is not a valid wpilog file")))?,
+        false => Log::open_wpilog(path, &shown).map_err(Error::Fatal)?,
     };
     let result = match &log {
         Log::Wpilog(buf) => {
